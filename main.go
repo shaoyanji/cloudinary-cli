@@ -16,28 +16,19 @@ import (
 )
 
 type Client struct {
-	CloudName string
-	APIKey    string
-	APISecret string
-	BaseURL   string
+	CloudName  string
+	APIKey     string
+	APISecret  string
 	HTTPClient *http.Client
 }
 
 func NewClient(cloudName, apiKey, apiSecret string) *Client {
-	if cloudName == "" {
-		cloudName = "res.cloudinary.com"
-	}
 	return &Client{
 		CloudName:  cloudName,
 		APIKey:     apiKey,
 		APISecret:  apiSecret,
-		BaseURL:    "https://api.cloudinary.com/v1_1/" + cloudName,
 		HTTPClient: &http.Client{Timeout: 60 * time.Second},
 	}
-}
-
-func (c *Client) basicAuth() (username, password string) {
-	return c.APIKey, c.APISecret
 }
 
 func (c *Client) do(req *http.Request) ([]byte, error) {
@@ -58,37 +49,12 @@ func (c *Client) do(req *http.Request) ([]byte, error) {
 	return body, nil
 }
 
-func (c *Client) Get(path string) ([]byte, error) {
-	req, err := http.NewRequest("GET", c.BaseURL+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	return c.do(req)
-}
-
-func (c *Client) Post(path string, body []byte) ([]byte, error) {
-	req, err := http.NewRequest("POST", c.BaseURL+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	return c.do(req)
-}
-
-func (c *Client) Delete(path string) ([]byte, error) {
-	req, err := http.NewRequest("DELETE", c.BaseURL+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	return c.do(req)
-}
-
-// parseCloudinaryURL parses cloudinary://<api_key>:<api_secret>@<cloud_name>
-func parseCloudinaryURL(url string) (apiKey, apiSecret, cloudName string, err error) {
-	if !strings.HasPrefix(url, "cloudinary://") {
+func parseCloudinaryURL(urlStr string) (apiKey, apiSecret, cloudName string, err error) {
+	if !strings.HasPrefix(urlStr, "cloudinary://") {
 		err = fmt.Errorf("invalid scheme")
 		return
 	}
-	rest := strings.TrimPrefix(url, "cloudinary://")
+	rest := strings.TrimPrefix(urlStr, "cloudinary://")
 	var userInfo, host string
 	if at := strings.Index(rest, "@"); at >= 0 {
 		userInfo = rest[:at]
@@ -143,7 +109,7 @@ func main() {
 			if apiKey == "" || apiSecret == "" || cloudName == "" {
 				return fmt.Errorf("credentials not set (CLOUDINARY_URL or CLOUDINARY_API_KEY/SECRET/CLOUD_NAME)")
 			}
-			client := NewClient(cloudName, apiKey, apiSecret)
+			_ = NewClient(cloudName, apiKey, apiSecret)
 
 			var filename string
 			var r io.Reader
@@ -184,20 +150,18 @@ func main() {
 			}
 			writer.Close()
 
-			// Upload endpoint: /v1_1/<cloud_name>/<resource_type>/upload
-			// Default resource_type: image
 			resourceType := "image"
 			if rt, _ := cmd.Flags().GetString("resourceType"); rt != "" {
 				resourceType = rt
 			}
-			path := fmt.Sprintf("/%s/upload", resourceType)
-			req, err := http.NewRequest("POST", client.BaseURL+path, body)
+			url := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/%s/upload", cloudName, resourceType)
+			req, err := http.NewRequest("POST", url, body)
 			if err != nil {
 				return err
 			}
 			req.Header.Set("Content-Type", writer.FormDataContentType())
 			req.SetBasicAuth(apiKey, apiSecret)
-			resp, err := client.HTTPClient.Do(req)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return err
 			}
@@ -209,7 +173,6 @@ func main() {
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(respBody))
 			}
-			// Pretty print JSON
 			var out interface{}
 			json.Unmarshal(respBody, &out)
 			enc := json.NewEncoder(os.Stdout)
@@ -230,13 +193,12 @@ func main() {
 			if apiKey == "" || apiSecret == "" || cloudName == "" {
 				return fmt.Errorf("credentials not set")
 			}
-			client := NewClient(cloudName, apiKey, apiSecret)
 			resourceType := "image"
 			if rt, _ := cmd.Flags().GetString("resourceType"); rt != "" {
 				resourceType = rt
 			}
-			path := fmt.Sprintf("/%s/resources/%s", cloudName, resourceType)
-			req, err := http.NewRequest("GET", client.BaseURL+path, nil)
+			base := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/resources/%s", cloudName, resourceType)
+			req, err := http.NewRequest("GET", base, nil)
 			if err != nil {
 				return err
 			}
@@ -248,12 +210,21 @@ func main() {
 				q.Set("max_results", fmt.Sprintf("%d", max))
 			}
 			req.URL.RawQuery = q.Encode()
-			resp, err := client.do(req)
+			req.SetBasicAuth(apiKey, apiSecret)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return err
 			}
+			defer resp.Body.Close()
+			respBody, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(respBody))
+			}
 			var out interface{}
-			json.Unmarshal(resp, &out)
+			json.Unmarshal(respBody, &out)
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			return enc.Encode(out)
@@ -272,18 +243,33 @@ func main() {
 			if apiKey == "" || apiSecret == "" || cloudName == "" {
 				return fmt.Errorf("credentials not set")
 			}
-			client := NewClient(cloudName, apiKey, apiSecret)
 			resourceType := "image"
 			if rt, _ := cmd.Flags().GetString("resourceType"); rt != "" {
 				resourceType = rt
 			}
-			path := fmt.Sprintf("/%s/resources/%s/upload/%s", cloudName, resourceType, args[0])
-			resp, err := client.Get(path)
+			base := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/resources/%s", cloudName, resourceType)
+			req, err := http.NewRequest("GET", base, nil)
 			if err != nil {
 				return err
 			}
+			q := req.URL.Query()
+			q.Set("public_id", args[0])
+			req.URL.RawQuery = q.Encode()
+			req.SetBasicAuth(apiKey, apiSecret)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			respBody, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(respBody))
+			}
 			var out interface{}
-			json.Unmarshal(resp, &out)
+			json.Unmarshal(respBody, &out)
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			return enc.Encode(out)
@@ -300,26 +286,35 @@ func main() {
 			if apiKey == "" || apiSecret == "" || cloudName == "" {
 				return fmt.Errorf("credentials not set")
 			}
-			client := NewClient(cloudName, apiKey, apiSecret)
 			resourceType := "image"
 			if rt, _ := cmd.Flags().GetString("resourceType"); rt != "" {
 				resourceType = rt
 			}
-			path := fmt.Sprintf("/%s/resources/%s/upload/%s", cloudName, resourceType, args[0])
-			req, err := http.NewRequest("DELETE", client.BaseURL+path, nil)
+			base := fmt.Sprintf("https://api.cloudinary.com/v1_1/%s/resources/%s", cloudName, resourceType)
+			req, err := http.NewRequest("DELETE", base, nil)
 			if err != nil {
 				return err
 			}
+			q := req.URL.Query()
+			q.Set("public_id", args[0])
 			if invalidate, _ := cmd.Flags().GetBool("invalidate"); invalidate {
-				q := req.URL.Query()
 				q.Set("invalidate", "true")
-				req.URL.RawQuery = q.Encode()
 			}
-			resp, err := client.do(req)
+			req.URL.RawQuery = q.Encode()
+			req.SetBasicAuth(apiKey, apiSecret)
+			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				return err
 			}
-			fmt.Println(string(resp))
+			defer resp.Body.Close()
+			respBody, err := io.ReadAll(resp.Body)
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(respBody))
+			}
+			fmt.Println(string(respBody))
 			return nil
 		},
 	}
